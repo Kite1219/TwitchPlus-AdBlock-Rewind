@@ -11,7 +11,6 @@ static char TPTaskKey;
 static void (*TPOldData)(id,SEL,id,id,id);
 static void (*TPOldComplete)(id,SEL,id,id,id);
 static NSString *const TPEnabledKey=@"TwitchPlusNativeAdRecoveryEnabled";
-static NSString *const TPCompactKey=@"TwitchPlusCompactWidePhone";
 
 static void TPCount(NSString *key) {
     @synchronized(TPLock) { TPStats[key]=@([TPStats[key] unsignedIntegerValue]+1); }
@@ -329,347 +328,8 @@ static void TPComplete(id self,SEL selector,NSURLSession *session,NSURLSessionTa
     TPOldComplete(self,selector,session,task,error);
 }
 
-// Layout implementation follows below; all UIKit work runs on the main thread.
-static NSHashTable *TPRoots;
-static char TPPinsKey,TPPinParentKey,TPDisabledPinsKey,TPMaskKey,TPCompactAppliedKey,TPVideoSizeKey,TPRefreshKey;
-static void (*TPOldFeedLayout)(id,SEL),(*TPOldVideoLayout)(id,SEL),(*TPOldRootLayout)(id,SEL),(*TPOldTheaterLayout)(id,SEL);
 static void (*TPOldDiscoveryLayout)(id,SEL);
-static void (*TPOldTheaterFrame)(id,SEL,CGRect),(*TPOldTheaterBounds)(id,SEL,CGRect);
-static void (*TPOldTheaterTransition)(id,SEL,CGSize,id);
-static NSString *TPGeometry=@"No feed layout observed yet";
-static NSString *TPTheaterGeometry=@"No theater layout observed yet";
 
-static id TPField(id object,const char *name) {
-    if(!object) return nil;
-    Ivar ivar=class_getInstanceVariable(object_getClass(object),name);
-    if(!ivar) return nil;
-    return object_getIvar(object,ivar);
-}
-static CGSize TPVideoSize(id feed) {
-    Ivar ivar=class_getInstanceVariable(object_getClass(feed),"videoSize");
-    return ivar?*(CGSize *)((char *)(__bridge void *)feed+ivar_getOffset(ivar)):(CGSize){0,0};
-}
-static BOOL TPKind(id object,const char *name) { return object && [object isKindOfClass:objc_getClass(name)]; }
-static BOOL TPWidePhone(UIWindow *window) {
-    // Use the window's system trait, unaffected by a child controller override.
-    // Fold/unfold and display scaling require no guessed screen dimensions.
-    return [UIDevice currentDevice].userInterfaceIdiom==0 && window && window.traitCollection.horizontalSizeClass==2;
-}
-static BOOL TPCompactEnabled(void) {
-    NSUserDefaults *defaults=[NSUserDefaults standardUserDefaults];
-    return ![defaults objectForKey:TPCompactKey] || [defaults boolForKey:TPCompactKey];
-}
-static void TPApplyCompact(UIViewController *root) {
-    if(![root respondsToSelector:@selector(traitOverrides)]) return;
-    BOOL apply=TPWidePhone(root.view.window) && TPCompactEnabled();
-    if(apply && !objc_getAssociatedObject(root,&TPCompactAppliedKey)) {
-        objc_setAssociatedObject(root,&TPCompactAppliedKey,@YES,1);
-        root.traitOverrides.horizontalSizeClass=1; TPCount(@"compactApplied");
-    } else if(!apply && objc_getAssociatedObject(root,&TPCompactAppliedKey)) {
-        Class trait=objc_getClass("UITraitHorizontalSizeClass");
-        if(trait && [root.traitOverrides respondsToSelector:@selector(removeTrait:)]) {
-            objc_setAssociatedObject(root,&TPCompactAppliedKey,nil,1); [root.traitOverrides removeTrait:trait];
-        }
-    }
-}
-static void TPRootLayout(UIViewController *self,SEL selector) {
-    [TPRoots addObject:self]; TPApplyCompact(self); TPOldRootLayout(self,selector);
-}
-static BOOL TPDescendant(id item,UIView *view) {
-    // Only external placement constraints are changed; internal rendering and
-    // scroll-view constraints must stay owned by the application.
-    if([item isKindOfClass:[UILayoutGuide class]]) item=[item owningView];
-    if(![item isKindOfClass:[UIView class]]) return NO;
-    UIView *child=item;
-    for(NSUInteger depth=0;child && depth<32;depth++,child=child.superview) if(child==view) return YES;
-    return NO;
-}
-static BOOL TPInternalLayoutItem(id item,UIView *view) {
-    if([item isKindOfClass:[UILayoutGuide class]]) return TPDescendant(item,view);
-    return item!=view && TPDescendant(item,view);
-}
-static void TPReleasePlacement(UIView *view) {
-    NSArray *pins=objc_getAssociatedObject(view,&TPPinsKey);
-    if(!pins) return;
-    [NSLayoutConstraint deactivateConstraints:pins];
-    // Restore only constraints whose original owner still contains both items.
-    // A reused feed player may already have moved into a different hierarchy.
-    for(NSDictionary *entry in objc_getAssociatedObject(view,&TPDisabledPinsKey)) {
-        NSArray *owners=[entry[@"owner"] allObjects];
-        UIView *owner=owners.count?owners[0]:nil;
-        NSArray *constraints=[entry[@"constraint"] allObjects];
-        NSLayoutConstraint *constraint=constraints.count?constraints[0]:nil;
-        if(owner && TPDescendant(constraint.firstItem,owner) &&
-           (!constraint.secondItem || TPDescendant(constraint.secondItem,owner))) constraint.active=YES;
-    }
-    view.translatesAutoresizingMaskIntoConstraints=[objc_getAssociatedObject(view,&TPMaskKey) boolValue];
-    objc_setAssociatedObject(view,&TPPinsKey,nil,1);
-    objc_setAssociatedObject(view,&TPPinParentKey,nil,1);
-    objc_setAssociatedObject(view,&TPDisabledPinsKey,nil,1);
-    objc_setAssociatedObject(view,&TPMaskKey,nil,1);
-}
-static NSArray *TPPreparePlacement(UIView *view,UIView *container,BOOL horizontalOnly) {
-    NSArray *pins=objc_getAssociatedObject(view,&TPPinsKey);
-    NSHashTable *parents=objc_getAssociatedObject(view,&TPPinParentKey);
-    NSArray *liveParents=parents.allObjects;
-    UIView *previous=liveParents.count?liveParents[0]:nil;
-    if(pins && (previous!=container || pins.count!=(horizontalOnly?2U:4U))) {
-        TPReleasePlacement(view); pins=nil;
-    }
-    NSMutableArray *disabled=objc_getAssociatedObject(view,&TPDisabledPinsKey);
-    if(!disabled) {
-        disabled=[NSMutableArray array];
-        objc_setAssociatedObject(view,&TPDisabledPinsKey,disabled,1);
-        objc_setAssociatedObject(view,&TPMaskKey,@(view.translatesAutoresizingMaskIntoConstraints),1);
-    }
-    for(NSDictionary *entry in [disabled copy])
-        if(![[entry[@"constraint"] allObjects] count]) [disabled removeObject:entry];
-    for(UIView *owner=view;owner;owner=owner.superview) {
-        // Snapshot because deactivation changes the owning view's collection.
-        NSArray *constraints=[owner.constraints copy];
-        for(NSLayoutConstraint *constraint in constraints) {
-            if([constraint.identifier hasPrefix:@"TwitchPlus."]) continue;
-            id first=constraint.firstItem,second=constraint.secondItem;
-            if(first!=view && second!=view) continue;
-            id other=first==view?second:first;
-            NSInteger attribute=first==view?constraint.firstAttribute:constraint.secondAttribute;
-            BOOL horizontal=(attribute==1 || attribute==2 || attribute==5 || attribute==6 || attribute==7 || attribute==9);
-            if(constraint.active && (!horizontalOnly || horizontal) && !TPInternalLayoutItem(other,view)) {
-                BOOL saved=NO;
-                for(NSDictionary *entry in disabled)
-                    if([[entry[@"constraint"] allObjects] containsObject:constraint]) { saved=YES; break; }
-                if(!saved) {
-                    NSHashTable *weak=[NSHashTable weakObjectsHashTable]; [weak addObject:owner];
-                    // Twitch retains its CURRENT constraints in _activeConstraints
-                    // (feed: _playerViewConstraints). A replaced chat/orientation
-                    // set must be allowed to die instead of resurrected later.
-                    NSHashTable *constraintRef=[NSHashTable weakObjectsHashTable]; [constraintRef addObject:constraint];
-                    [disabled addObject:@{@"constraint":constraintRef,@"owner":weak}];
-                }
-                constraint.active=NO;
-            }
-        }
-        if(owner==container) break;
-    }
-    return pins;
-}
-static void TPStorePins(UIView *view,UIView *container,NSArray *pins) {
-    view.translatesAutoresizingMaskIntoConstraints=NO;
-    for(NSLayoutConstraint *pin in pins) pin.identifier=@"TwitchPlus.playerViewport";
-    objc_setAssociatedObject(view,&TPPinsKey,pins,1);
-    NSHashTable *weak=[NSHashTable weakObjectsHashTable]; [weak addObject:container];
-    objc_setAssociatedObject(view,&TPPinParentKey,weak,1);
-}
-static void TPPlace(UIView *view,UIView *container,CGRect fitted,BOOL horizontalOnly) {
-    if(!tp_rect_valid(fitted)) return;
-    NSArray *pins=TPPreparePlacement(view,container,horizontalOnly);
-    if(!pins) {
-        NSLayoutConstraint *left=[view.centerXAnchor constraintEqualToAnchor:container.centerXAnchor constant:0];
-        NSLayoutConstraint *width=[view.widthAnchor constraintEqualToConstant:fitted.size.width];
-        if(horizontalOnly) pins=@[left,width];
-        else pins=@[left,width,[view.centerYAnchor constraintEqualToAnchor:container.centerYAnchor constant:0],
-                    [view.heightAnchor constraintEqualToConstant:fitted.size.height]];
-        TPStorePins(view,container,pins);
-    }
-    CGRect bounds=container.bounds;
-    double values[4]={fitted.origin.x+fitted.size.width*.5-bounds.origin.x-bounds.size.width*.5,
-        fitted.size.width,fitted.origin.y+fitted.size.height*.5-bounds.origin.y-bounds.size.height*.5,fitted.size.height};
-    for(NSUInteger i=0;i<pins.count;i++) {
-        NSLayoutConstraint *pin=pins[i]; if(pin.constant!=values[i]) pin.constant=values[i];
-        if(!pin.active) pin.active=YES;
-    }
-}
-static void TPMatch(UIView *view,UIView *reference,UIView *owner) {
-    NSArray *pins=TPPreparePlacement(view,owner,NO);
-    if(!pins) {
-        pins=@[[view.leadingAnchor constraintEqualToAnchor:reference.leadingAnchor constant:0],
-               [view.trailingAnchor constraintEqualToAnchor:reference.trailingAnchor constant:0],
-               [view.topAnchor constraintEqualToAnchor:reference.topAnchor constant:0],
-               [view.bottomAnchor constraintEqualToAnchor:reference.bottomAnchor constant:0]];
-        TPStorePins(view,owner,pins);
-    }
-    for(NSLayoutConstraint *pin in pins) if(!pin.active) pin.active=YES;
-}
-static UIView *TPFeedAncestor(UIView *view) {
-    for(NSUInteger depth=0;view && depth<24;depth++,view=view.superview)
-        if(TPKind(view,"_TtC6Twitch14FeedPlayerView")) return view;
-    return nil;
-}
-static void TPAspect(UIView *video) {
-    Ivar flag=class_getInstanceVariable(object_getClass(video),"videoFillsViewBounds");
-    if(flag) *(unsigned char *)((char *)(__bridge void *)video+ivar_getOffset(flag))=0;
-    UIView *layerView=TPField(video,"playerLayerView"); id layer=layerView.layer;
-    if([layer respondsToSelector:@selector(setVideoGravity:)]) {
-        // NSObject dynamic dispatch through a declared selector, no guessed ivar
-        // layout for IVSPlayerLayer or its internal rendering objects.
-        void (*send)(id,SEL,id)=(void *)dlsym((void *)(intptr_t)-2,"objc_msgSend");
-        id (*get)(id,SEL)=(void *)dlsym((void *)(intptr_t)-2,"objc_msgSend");
-        if(send && get && ![get(layer,@selector(videoGravity)) isEqual:@"AVLayerVideoGravityResizeAspect"])
-            send(layer,@selector(setVideoGravity:),@"AVLayerVideoGravityResizeAspect");
-    }
-    UIScrollView *scroll=TPField(video,"scrollView");
-    NSString *size=[NSString stringWithFormat:@"%.2f:%.2f",video.bounds.size.width,video.bounds.size.height];
-    if(![objc_getAssociatedObject(video,&TPVideoSizeKey) isEqual:size]) {
-        if([scroll isKindOfClass:[UIScrollView class]]) scroll.zoomScale=1;
-        objc_setAssociatedObject(video,&TPVideoSizeKey,size,1);
-    }
-}
-static CGRect TPSidebarClip(UIView *root,UIView *container,CGRect area,NSUInteger depth,NSUInteger *budget) {
-    if(!root || depth>18 || !*budget || root.hidden || root.alpha<.05) return area;
-    (*budget)--;
-    if(root!=container && !TPDescendant(container,root)) {
-        NSString *name=[NSString stringWithUTF8String:class_getName(object_getClass(root))];
-        if([name containsString:@"Sidebar"] || [name containsString:@"SideBar"]) {
-            CGRect box=[root convertRect:root.bounds toView:container];
-            if(tp_rect_valid(box) && box.size.width>=120 && box.size.width<=container.window.bounds.size.width*.48 &&
-               box.size.height>=container.window.bounds.size.height*.5 && box.origin.x<=area.origin.x+2 &&
-               box.origin.x+box.size.width>area.origin.x) {
-                double edge=box.origin.x+box.size.width;
-                area.size.width-=edge-area.origin.x; area.origin.x=edge;
-            }
-        }
-    }
-    for(UIView *child in root.subviews) area=TPSidebarClip(child,container,area,depth+1,budget);
-    return area;
-}
-static void TPFeedLayout(UIView *self,SEL selector) {
-    TPOldFeedLayout(self,selector); TPCount(@"feedLayouts");
-    UIView *container=TPField(self,"playerContainerView"),*video=TPField(self,"playerView");
-    if(![container isKindOfClass:[UIView class]] || !TPKind(video,"_TtC6Twitch15VideoPlayerView") ||
-       video.superview!=container || !container.window) { TPCount(@"feedHierarchyBypass"); return; }
-    CGRect area=container.bounds;
-    // The immediate card parent can retain the old width. Walk every clipping
-    // ancestor, including the actual window, using converted coordinates.
-    NSUInteger ancestors=0;
-    for(UIView *parent=container.superview;parent && ancestors<40;parent=parent.superview,ancestors++) {
-        if(parent.clipsToBounds || parent==container.window) {
-            CGRect clip=[parent convertRect:parent.bounds toView:container];
-            if(tp_rect_valid(clip)) area=tp_intersect_horizontal(area,clip);
-        }
-    }
-    NSUInteger budget=1000;
-    area=TPSidebarClip(container.window,container,area,0,&budget);
-    CGSize size=TPVideoSize(self);
-    // IVS reports the real source dimensions even before FeedPlayerView caches it.
-    if(!(size.width>0 && size.height>0)) {
-        id player=TPField(self,"player");
-        if([player respondsToSelector:@selector(videoSize)]) {
-            CGSize (*send)(id,SEL)=(void *)dlsym((void *)(intptr_t)-2,"objc_msgSend");
-            if(send) size=send(player,@selector(videoSize));
-        }
-    }
-    CGRect fitted=tp_aspect_fit(size,area);
-    TPGeometry=[NSString stringWithFormat:@"Feed container %.0fx%.0f; visible x=%.0f width=%.0f; source %.0fx%.0f; fitted %.0fx%.0f; ancestors %lu",
-        container.bounds.size.width,container.bounds.size.height,area.origin.x,area.size.width,
-        size.width,size.height,fitted.size.width,fitted.size.height,(unsigned long)ancestors];
-    if(!tp_rect_valid(fitted)) { TPCount(@"feedSizeBypass"); return; }
-    TPPlace(video,container,fitted,NO); TPAspect(video); TPCount(@"feedFits");
-    UIView *thumbnail=TPField(self,"thumbnailView");
-    if([thumbnail isKindOfClass:[UIView class]]) thumbnail.contentMode=1;
-}
-static void TPVideoLayout(UIView *self,SEL selector) {
-    BOOL feed=TPFeedAncestor(self)!=nil;
-    if(!feed) TPReleasePlacement(self);
-    if(feed) TPAspect(self);
-    TPOldVideoLayout(self,selector);
-    if(feed) TPAspect(self);
-}
-static BOOL TPVisibleIn(UIView *view,UIView *root) {
-    for(NSUInteger depth=0;view && depth<32;depth++,view=view.superview) {
-        if(view.hidden || view.alpha<.05) return NO;
-        if(view==root) return YES;
-    }
-    return NO;
-}
-static void TPReleaseTheater(UIView *theater) {
-    for(NSString *name in @[@"controlsView",@"controlsContainerView",@"videoPlayerStackView",@"videoPlayerViewConstraintProxy"]) {
-        UIView *view=TPField(theater,name.UTF8String);
-        if([view isKindOfClass:[UIView class]]) TPReleasePlacement(view);
-    }
-}
-static void TPFitTheater(UIView *self) {
-    UIView *stack=TPField(self,"videoPlayerStackView"),*video=TPField(self,"videoPlayerView");
-    UIView *container=TPField(self,"controlsContainerView"),*controls=TPField(self,"controlsView");
-    UIView *proxy=TPField(self,"videoPlayerViewConstraintProxy");
-    BOOL proxyParent=[proxy isKindOfClass:[UIView class]] && proxy.superview==self;
-    // Never render outside the native gesture owner's bounds. UIKit rejects
-    // touches outside an ancestor even when clipsToBounds is disabled.
-    if(!self.window || !TPWidePhone(self.window) ||
-       ![stack isKindOfClass:[UIView class]] || ![container isKindOfClass:[UIView class]] ||
-       ![controls isKindOfClass:[UIView class]] ||
-       (stack.superview!=self && !(proxyParent && stack.superview==proxy)) ||
-       (container.superview!=self && !(proxyParent && container.superview==proxy)) ||
-       controls.superview!=container) { TPReleaseTheater(self); return; }
-    CGRect native=[stack convertRect:stack.bounds toView:self];
-    CGRect window=[self.window convertRect:self.window.bounds toView:self];
-    UIView *chat=TPField(self,"accessoryContainerView");
-    CGRect chatBox={0};
-    if([chat isKindOfClass:[UIView class]] && TPVisibleIn(chat,self)) chatBox=[chat convertRect:chat.bounds toView:self];
-    CGRect area=tp_theater_viewport(self.bounds,window,native,chatBox,1);
-    if(!tp_rect_valid(area)) { TPReleaseTheater(self); return; }
-    if(proxyParent && (stack.superview==proxy || container.superview==proxy)) TPPlace(proxy,self,area,YES);
-    TPPlace(stack,self,area,YES);
-    // Move the actual control hierarchy, including the native tap surface and
-    // the rewind timeline. Resizing the rendered video alone leaves dead space.
-    // Relative edges follow the final Auto Layout result, including the native
-    // portrait aspect-ratio height. No cached pre-rotation control dimensions.
-    TPMatch(container,stack,self);
-    TPMatch(controls,container,self);
-    if([video isKindOfClass:[UIView class]]) TPAspect(video);
-    TPCount(@"theaterViewportLayouts");
-    TPTheaterGeometry=[NSString stringWithFormat:@"Theater %.0fx%.0f; viewport (%.0f,%.0f) %.0fx%.0f; chat (%.0f,%.0f) %.0fx%.0f; controls %.0fx%.0f",
-        self.bounds.size.width,self.bounds.size.height,area.origin.x,area.origin.y,area.size.width,area.size.height,
-        chatBox.origin.x,chatBox.origin.y,chatBox.size.width,chatBox.size.height,controls.bounds.size.width,controls.bounds.size.height];
-}
-static void TPTheaterLayout(UIView *self,SEL selector) {
-    TPOldTheaterLayout(self,selector); TPFitTheater(self);
-}
-static void TPRefreshTheater(UIView *theater,BOOL resetTaps) {
-    if(!theater.window) return;
-    [theater setNeedsLayout]; [theater layoutIfNeeded];
-    if(resetTaps) for(NSString *name in @[@"tapGesture",@"doubleTapGesture"]) {
-        UIGestureRecognizer *gesture=TPField(theater,name.UTF8String);
-        if([gesture isKindOfClass:[UIGestureRecognizer class]] && gesture.enabled) {
-            // Cancel only the native tap's stale transition state. Keep its
-            // original target, delegate, view and disabled/enabled preference.
-            gesture.enabled=NO; gesture.enabled=YES;
-        }
-    }
-    TPCount(@"theaterGeometryRefreshes");
-}
-static void TPQueueTheaterRefresh(UIView *theater) {
-    if(objc_getAssociatedObject(theater,&TPRefreshKey)) return;
-    objc_setAssociatedObject(theater,&TPRefreshKey,@YES,1);
-    __weak UIView *weak=theater;
-    dispatch_async(dispatch_get_main_queue(),^{
-        UIView *view=weak; if(!view) return;
-        objc_setAssociatedObject(view,&TPRefreshKey,nil,1); TPRefreshTheater(view,NO);
-    });
-}
-static void TPTheaterSetFrame(UIView *self,SEL selector,CGRect frame) {
-    CGRect old=self.frame;
-    BOOL changed=old.size.width!=frame.size.width || old.size.height!=frame.size.height;
-    if(changed) TPReleaseTheater(self);
-    TPOldTheaterFrame(self,selector,frame);
-    if(changed) TPQueueTheaterRefresh(self);
-}
-static void TPTheaterSetBounds(UIView *self,SEL selector,CGRect bounds) {
-    CGRect old=self.bounds;
-    BOOL changed=old.size.width!=bounds.size.width || old.size.height!=bounds.size.height;
-    if(changed) TPReleaseTheater(self);
-    TPOldTheaterBounds(self,selector,bounds);
-    if(changed) TPQueueTheaterRefresh(self);
-}
-static void TPTheaterTransition(UIViewController *self,SEL selector,CGSize size,id<UIViewControllerTransitionCoordinator> coordinator) {
-    UIView *theater=TPField(self,"$__lazy_storage_$_theaterView");
-    if(![theater isKindOfClass:[UIView class]]) theater=nil;
-    TPReleaseTheater(theater);
-    TPOldTheaterTransition(self,selector,size,coordinator);
-    __weak UIView *weak=theater;
-    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-        (void)context; TPRefreshTheater(weak,YES);
-    }];
-}
 static void TPDiscoveryLayout(UIViewController *self,SEL selector) {
     TPOldDiscoveryLayout(self,selector);
     for(UIViewController *controller=self;controller;controller=controller.parentViewController) {
@@ -695,13 +355,6 @@ static void TPDiscoveryLayout(UIViewController *self,SEL selector) {
         }
     }
 }
-static void TPExistingRoots(UIViewController *controller,NSUInteger depth) {
-    if(!controller || depth>16) return;
-    if(TPKind(controller,"_TtC6Twitch18RootViewController")) {
-        [TPRoots addObject:controller]; TPApplyCompact(controller); [controller.view setNeedsLayout];
-    }
-    for(UIViewController *child in controller.childViewControllers) TPExistingRoots(child,depth+1);
-}
 static IMP TPHook(const char *className,SEL selector,IMP replacement) {
     Class class=objc_getClass(className); if(!class) return 0;
     Method method=class_getInstanceMethod(class,selector); if(!method) return 0;
@@ -712,7 +365,6 @@ static IMP TPHook(const char *className,SEL selector,IMP replacement) {
 
 @interface TwitchPlusFixActions:NSObject
 - (void)diagnostics:(UIView *)sender;
-- (void)compactChanged:(UISwitch *)sender;
 @end
 static TwitchPlusFixActions *TPActions;
 @implementation TwitchPlusFixActions
@@ -722,7 +374,7 @@ static TwitchPlusFixActions *TPActions;
     @synchronized(TPLock) {
         for(NSString *key in TPStats) [text appendFormat:@"%@: %@\n",key,TPStats[key]];
     }
-    [text appendFormat:@"Ad filter setting (next stream): %d\nCompact wide phone: %d\n%@\n%@\n",TPEnabled(),TPCompactEnabled(),TPGeometry,TPTheaterGeometry];
+    [text appendFormat:@"Ad filter setting (next stream): %d\n",TPEnabled()];
     UIWindow *window=sender.window;
     [text appendFormat:@"Window %.0fx%.0f; idiom %ld; safe insets L%.0f R%.0f\n",
         window.bounds.size.width,window.bounds.size.height,(long)[UIDevice currentDevice].userInterfaceIdiom,
@@ -736,19 +388,9 @@ static TwitchPlusFixActions *TPActions;
         [(UIViewController *)responder presentViewController:alert animated:YES completion:nil];
     }
 }
-- (void)compactChanged:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:TPCompactKey];
-    for(UIViewController *root in TPRoots.allObjects) { TPApplyCompact(root); [root.view setNeedsLayout]; }
-}
 @end
 
 __attribute__((visibility("default"))) void tp_add_diagnostics(UIStackView *stack) {
-    UILabel *description=[UILabel new]; description.numberOfLines=0; description.textColor=[UIColor labelColor];
-    description.text=@"Wide phone layout uses Twitch's compact navigation to avoid the broken tablet sidebar. You can turn it off to test the sidebar layout. Changes apply to this window.";
-    UIStackView *row=[UIStackView new]; UILabel *label=[UILabel new]; label.text=@"Compact layout on wide phones"; label.numberOfLines=0; label.textColor=[UIColor labelColor];
-    UISwitch *toggle=[UISwitch new]; toggle.on=TPCompactEnabled(); toggle.accessibilityLabel=@"Compact layout on wide phones";
-    [toggle addTarget:TPActions action:@selector(compactChanged:) forControlEvents:4096];
-    [row addArrangedSubview:label]; [row addArrangedSubview:toggle]; [stack addArrangedSubview:row]; [stack addArrangedSubview:description];
     UIButton *button=[UIButton buttonWithType:1]; [button setTitle:@"Copy runtime diagnostics" forState:0];
     [button addTarget:TPActions action:@selector(diagnostics:) forControlEvents:64];
     [button.heightAnchor constraintEqualToConstant:44].active=YES; [stack addArrangedSubview:button];
@@ -780,30 +422,17 @@ static void TPInstall(NSUInteger attempt) {
     TPOldComplete=(void *)method_getImplementation(complete);
     TPOldData=(void *)TPHook("IVSPlayerURLSessionDelegate",@selector(URLSession:dataTask:didReceiveData:),(IMP)TPData);
     TPOldComplete=(void *)TPHook("IVSPlayerURLSessionDelegate",@selector(URLSession:task:didCompleteWithError:),(IMP)TPComplete);
-    TPOldFeedLayout=(void *)TPHook("_TtC6Twitch14FeedPlayerView",@selector(layoutSubviews),(IMP)TPFeedLayout);
-    TPOldVideoLayout=(void *)TPHook("_TtC6Twitch15VideoPlayerView",@selector(layoutSubviews),(IMP)TPVideoLayout);
-    TPOldRootLayout=(void *)TPHook("_TtC6Twitch18RootViewController",@selector(viewDidLayoutSubviews),(IMP)TPRootLayout);
-    TPOldTheaterLayout=(void *)TPHook("_TtC6Twitch11TheaterView",@selector(layoutSubviews),(IMP)TPTheaterLayout);
-    TPOldTheaterFrame=(void *)TPHook("_TtC6Twitch11TheaterView",@selector(setFrame:),(IMP)TPTheaterSetFrame);
-    TPOldTheaterBounds=(void *)TPHook("_TtC6Twitch11TheaterView",@selector(setBounds:),(IMP)TPTheaterSetBounds);
-    TPOldTheaterTransition=(void *)TPHook("_TtC6Twitch21TheaterViewController",@selector(viewWillTransitionToSize:withTransitionCoordinator:),(IMP)TPTheaterTransition);
     TPOldDiscoveryLayout=(void *)TPHook("_TtC6Twitch30DiscoveryFeedTabViewController",@selector(viewDidLayoutSubviews),(IMP)TPDiscoveryLayout);
     @synchronized(TPLock) {
         TPStats[@"networkHooksInstalled"]=@(TPOldData && TPOldComplete);
-        TPStats[@"feedHookInstalled"]=@(TPOldFeedLayout!=0);
-        TPStats[@"videoHookInstalled"]=@(TPOldVideoLayout!=0);
-        TPStats[@"rootHookInstalled"]=@(TPOldRootLayout!=0);
-        TPStats[@"theaterHookInstalled"]=@(TPOldTheaterLayout!=0);
-        TPStats[@"theaterRotationHookInstalled"]=@(TPOldTheaterFrame && TPOldTheaterBounds && TPOldTheaterTransition);
     }
-    for(UIWindow *window in [UIApplication sharedApplication].windows) TPExistingRoots(window.rootViewController,0);
 }
 #ifndef TP_LAYOUT_TEST
 __attribute__((constructor)) static void TPInitialize(void) {
     @autoreleasepool {
         TPLock=[NSObject new]; TPStats=[NSMutableDictionary dictionary];
         TPMappings=[NSMutableDictionary dictionary]; TPChannels=[NSMutableDictionary dictionary];
-        TPRoots=[NSHashTable weakObjectsHashTable]; TPActions=[TwitchPlusFixActions new];
+        TPActions=[TwitchPlusFixActions new];
         NSURLSessionConfiguration *config=[NSURLSessionConfiguration ephemeralSessionConfiguration];
         config.HTTPShouldSetCookies=NO; config.HTTPCookieStorage=nil; config.URLCredentialStorage=nil; config.URLCache=nil;
         config.timeoutIntervalForRequest=2; config.timeoutIntervalForResource=3;
@@ -814,3 +443,4 @@ __attribute__((constructor)) static void TPInitialize(void) {
     }
 }
 #endif
+
