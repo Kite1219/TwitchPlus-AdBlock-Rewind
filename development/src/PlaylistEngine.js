@@ -91,6 +91,9 @@ function createPlaylistLib() {
     // URL fragments of ad and placeholder segments, as observed in the field by TwitchAdSolutions.
     // Real segment URLs use a base64url token, so these slash-delimited fragments can't occur in them by chance.
     const AD_SEGMENT_URL_PATTERNS = ['/adsquared/', '/_404/', '/processing'];
+    function adURL(uri) {
+        return AD_SEGMENT_URL_PATTERNS.some(pattern => uri.includes(pattern));
+    }
 
     // twitch-stitched-ad, twitch-stitched-* variants, twitch-ad-quartile, twitch-maf-ad, ...
     function isAdDateRangeClass(className) {
@@ -136,7 +139,8 @@ function createPlaylistLib() {
                     if (!Number.isFinite(offset) || !Number.isFinite(length) || length <= 0) playlist.unsupportedByteRange = true;
                     else { byteRange = length + '@' + offset; previousRangeURI = uri; previousRangeEnd = offset + length; }
                 }
-                const forcedAd = inCue || AD_SEGMENT_URL_PATTERNS.some((pattern) => uri.includes(pattern));
+                // Creative labels can outlast the corresponding DATERANGE.
+                const forcedAd = inCue || adURL(uri) || /^(Amazon|DCM)\|/i.test(title.trim());
                 const originalSequence = playlist.mediaSequence + playlist.segments.length;
                 let segmentKey = keyLine;
                 if (segmentKey) {
@@ -190,7 +194,10 @@ function createPlaylistLib() {
                 }
                 playlist.dateRanges.push({ line, className });
             } else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                if (adURL(line)) playlist.hasAdMarkers = true;
                 playlist.prefetch.push(line.slice(23));
+            } else if (/^#EXT-X-(PART|PRELOAD-HINT):/.test(line) && adURL(line)) {
+                playlist.hasAdMarkers = true;
             } else if (line === '#EXT-X-ENDLIST') {
                 playlist.endList = true;
             }
@@ -473,13 +480,13 @@ function createPlaylistLib() {
             }
         }
         if (!showingAd) source = { playlist: main, key: target.key, id: 'main' };
-        if (!source && !timeline.segments.length) {
-            // No fabricated media / zero-segment playlist: preserve the original
-            // response if startup has no usable backup and no live history.
-            return { body: raw, rewritten: false, backup: false, ad: showingAd, noSource: true };
-        }
         timeline.virtual = true;
         if (source) Lib.appendToTimeline(timeline, source.playlist.segments, source.key, source.id, channelState.sequence, 3);
+        else if (!timeline.segments.length) {
+            // A channel opened mid-break may still have live frames before the ad.
+            // Otherwise leave the playlist open for reload, without any ad URIs.
+            Lib.appendToTimeline(timeline, main.segments, target.key, 'main', channelState.sequence);
+        }
         Lib.trimTimeline(timeline, 16);
         const selected = source ? source.playlist : main;
         const body = Lib.renderTimeline(timeline, {
@@ -488,7 +495,7 @@ function createPlaylistLib() {
             headerLines: selected.dateRanges.filter(d => d.className === 'timestamp' || d.className === 'twitch-session').map(d => d.line),
             // Omit low-latency prefetch/parts after a rewrite: only fully parsed
             // live segments may enter the player, including the very first poll.
-            prefetch: [], endList: main.endList,
+            prefetch: [], endList: main.endList && !showingAd,
         });
         return { body, rewritten: true, backup: !!source && source.id !== 'main', ad: showingAd,
             held: !source, noSource: !source, segments: timeline.segments.length };

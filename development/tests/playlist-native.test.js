@@ -69,9 +69,34 @@ test('failure with live history holds real frames and can recover later',()=>{
     const seq=Lib.parseMedia(recovered.body).segments.map(s=>s.seq);
     assert.ok(seq.every((n,i)=>i===0 || n===seq[i-1]+1));
 });
-test('failure at startup does not fabricate media or return an empty live playlist',()=>{
+test('an ad-only startup stays reloadable until real video arrives',()=>{
     const result=process('no-source',ads);
-    assert.equal(result.noSource,true);assert.equal(result.body,ads);
+    assert.equal(result.noSource,true);assert.equal(result.held,true);
+    assert.match(result.body,/^#EXTM3U\n/);
+    assert.match(result.body,/#EXT-X-TARGETDURATION:2/);
+    assert.doesNotMatch(result.body,/EXTINF|ENDLIST|Amazon|https:|stitched/);
+    assert.equal(process('no-source',ads).body,result.body);
+    assert.match(process('no-source',live(620)).body,/live-623.ts/);
+});
+test('startup during a break preserves the live portion only',()=>{
+    const result=process('partial',live(100)+ads.slice(ads.indexOf('#EXT-X-DATERANGE')));
+    assert.match(result.body,/live-103.ts/);
+    assert.doesNotMatch(result.body,/adsquared|Amazon/);
+});
+test('creative titles without dateranges cannot be used as live backups',()=>{
+    for(const label of ['Amazon','DCM']) {
+        const pod=live(30).replaceAll(',live',','+label+'|123');
+        assert.equal(engine.eligible(pod),false);
+        assert.equal(engine.inspect(label,'main-url',full,pod).needsBackup,true);
+        assert.match(process(label,pod,live(70)).body,/live-73.ts/);
+    }
+});
+test('ad hints are removed even before the first full ad segment',()=>{
+    for(const hint of ['#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PRELOAD-HINT:TYPE=PART,URI=', '#EXT-X-PART:URI=']) {
+        const result=process(hint,live(400)+hint+'https://video.ttvnw.net/adsquared/next.ts\n');
+        assert.doesNotMatch(result.body,/adsquared/);
+        assert.match(result.body,/live-403.ts/);
+    }
 });
 test('rewritten responses drop prefetch hints that could carry ad media',()=>{
     const result=process('prefetch',ads,live(700)+'#EXT-X-TWITCH-PREFETCH:https://video.ttvnw.net/adsquared/next.ts\n');

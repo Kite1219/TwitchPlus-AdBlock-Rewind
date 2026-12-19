@@ -4,7 +4,7 @@ Ad blocking, live rewind, read-only chat and local Forced Follow for iPhone and 
 
 ## Download
 
-### [Download TwitchPlus v1.6](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases/download/v1.6/TwitchPlus-v1.6-Standard-unsigned.ipa)
+### [Download TwitchPlus v1.6.1](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases/download/v1.6.1/TwitchPlus-v1.6.1-Standard-unsigned.ipa)
 
 [Latest release](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases/latest) · [Version history](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases) · [Report a problem](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/issues/new)
 
@@ -35,7 +35,7 @@ v1.6 ships the Standard Layout IPA. It restores Twitch’s original window compa
 
 ## Development
 
-[Build guide](development/BUILD.md) · [Package tester](development/IPA-TESTER.md) · [Release notes](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases/tag/v1.6) · [Changelog](CHANGELOG.md)
+[Build guide](development/BUILD.md) · [Package tester](development/IPA-TESTER.md) · [Release notes](https://github.com/Kite1219/TwitchPlus-AdBlock-Rewind/releases/tag/v1.6.1) · [Changelog](CHANGELOG.md)
 
 All development material is kept in `development/`: source, tests, build tools, release records and archived notes. Historical investigation notes are in [development/archive](development/archive/README.md).
 

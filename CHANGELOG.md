@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.1
+
+Improved startup ad filtering, creative detection and prefetch suppression. Validated against 402 captured playlist responses. Device testing pending.
+
 ## 1.5
 
 Promotes the former Beta 5 build to the regular release. Includes chat-aware video sizing, aligned controls/timeline, rotation restoration, compact Duo navigation, optional rewind and native playlist filtering. No IPA code changes were made during promotion. See [release notes](development/releases/v1.5.md).
